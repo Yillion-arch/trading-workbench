@@ -3,7 +3,7 @@
 <head>
 <meta name="referrer" content="no-referrer">
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-fSt9fMwElwBr6D40MDQfd7eJ9axbJpEKCXn0e9sG+ZI=' 'sha256-eKVKX75VNoKZTpv8FDmhUoVMRYre+8mdAc85akIKk0M=' 'sha256-hXCesTXj4GCshB0sqt7XKkhHzpNw5IKz6Jq4OxRZ+zA='; img-src data:; font-src data:; style-src 'unsafe-inline'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-fSt9fMwElwBr6D40MDQfd7eJ9axbJpEKCXn0e9sG+ZI=' 'sha256-eKVKX75VNoKZTpv8FDmhUoVMRYre+8mdAc85akIKk0M=' 'sha256-0hoiD34OH0bQa1cpygZ37I6aU22ir3DkNnehX5SzBO4='; img-src data:; font-src data:; style-src 'unsafe-inline'; connect-src https://tw-journal.workbench-4035291d41.workers.dev; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>Trading Workbench</title>
@@ -523,7 +523,7 @@ function home(){
   const today=new Date().toLocaleDateString('en-GB',{weekday:'long',day:'numeric',month:'long',year:'numeric'});
   return `<div class="wrap launch">
    <div class="heading"><h1>Decision Launcher</h1><span class="today">${icon('date',17)}${today}</span></div>
-   <p class="hint">本机模式 · 数据仅保存在当前浏览器。换设备或清除数据前，请在 History 导出记录。</p>
+   <p class="hint" id="mobileHome">${esc(device.status)}</p>
    ${!saved?'<p class="caution">浏览器存储不可用，离开前请导出分析。</p>':''}
    <section class="deck" aria-label="开始决策">${Object.entries(flows).map(([k,[title,subtitle]],i)=>`
      <button class="hero ${k}" data-action="new:${k}" style="--order:${i}">
@@ -1131,7 +1131,7 @@ function readRecord(r){
    '<div class="buttons">'+(review?(r.outcome&&!d.sample?weeklyLink(r.outcome.date):''):btn('review-record:'+r.id,'Record Outcome','primary'))+
    btn('restore-record:'+r.id,icon('copy',15)+' 复制为草稿')+
    '</div>'+
-   hint(d.sample?'示例只保存在本地。':'本条记录仅保存在当前浏览器。')+
+   hint(d.sample?'示例只保存在本地。':'同步状态请在 History 中查看。')+
    (links?'<div class="buttons">'+links+'</div>':''));
  $('#recordText').value=r.markdown;
 }
@@ -1237,9 +1237,145 @@ document.addEventListener('change',async e=>{
  }catch{notify('文件无效、记录冲突或超过 16 MB，未导入')}
 });
 
-function syncPanel(){return hint('此版本不会自动上传。跨设备时，导出后在另一台设备的 History 中导入。')}
-function syncActions(){return '<small>本机</small>'}
-function onRecordSaved(){}
+// Mobile pairing authorizes only journal snapshots. The GitHub token stays on the Worker.
+const journalHost='https://tw-journal.workbench-4035291d41.workers.dev';
+const device={key:null,busy:false,again:false,status:'未配对 · 正式记录仅在此浏览器保存',seen:new Set(),last:0};
+const queuePrefix='tw-web:pending:';
+const toHex=data=>Array.from(new Uint8Array(data),b=>b.toString(16).padStart(2,'0')).join('');
+function keyStore(value){
+ return new Promise((resolve,reject)=>{
+   const req=indexedDB.open('tw-private-pair-v1',1);
+   req.onupgradeneeded=()=>req.result.createObjectStore('keys');
+   req.onerror=()=>reject(Error('无法打开设备存储'));
+   req.onsuccess=()=>{
+     const db=req.result,tx=db.transaction('keys',value===undefined?'readonly':'readwrite'),store=tx.objectStore('keys');
+     const op=value===undefined?store.get('journal'):value?store.put(value,'journal'):store.delete('journal');
+     tx.oncomplete=()=>{db.close();resolve(op.result)};
+     tx.onabort=()=>{db.close();reject(Error('无法保存设备授权'))};
+   };
+ });
+}
+async function mobileRequest(want=[],send=[],key=device.key){
+ const body=JSON.stringify({at:Date.now(),want,send});
+ const sig=toHex(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(body)));
+ const ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),40000);
+ try{
+   const r=await fetch(journalHost+'/v1/sync',{method:'POST',credentials:'omit',redirect:'error',cache:'no-store',
+    headers:{'Content-Type':'application/json','X-Workbench-Signature':sig},body,signal:ctrl.signal});
+   if(!r.ok)throw Error(({401:'配对码无效或设备时间不准确',409:'记录有冲突，请刷新后重试',412:'私有库信息变化，已暂停',422:'记录未通过校验',424:'请检查私有库授权是否到期',503:'服务等待私有库授权'})[r.status]||'同步服务暂不可用');
+   const data=await r.json();
+   if(!data.index||Array.isArray(data.index)||!Array.isArray(data.rows)||data.rows.length!==want.length||
+    !Object.entries(data.index).every(([id,h])=>uuidV4(id)&&/^[0-9a-f]{40}$/.test(h)))throw Error('无法验证云端目录');
+   return data;
+ }finally{clearTimeout(timer)}
+}
+async function recordHash(row){
+ const json=JSON.stringify(row),enc=new TextEncoder();
+ return toHex(await crypto.subtle.digest('SHA-1',enc.encode('blob '+enc.encode(json).length+'\0'+json)));
+}
+function markPending(r){
+ if(r.draft.sample)return;
+ localStorage.setItem(queuePrefix+r.id,'1');
+ if(r.parentId&&!device.seen.has(r.parentId))localStorage.setItem(queuePrefix+r.parentId,'1');
+}
+function syncPanel(){
+ return panel('Private Sync','<p id="mobileStatus" role="status" class="hint">'+esc(device.status)+'</p>'+
+ '<div class="buttons">'+(device.key?btn('mobile-now','立即同步','primary')+btn('mobile-all','补传已有记录')+btn('mobile-off','解除配对','link'):btn('mobile-pair','Pair Device · 配对设备','primary'))+'</div>'+
+ hint(device.key?'配对后自动同步新决策和结果。未同步的旧记录可手动补传。':'仅在个人设备上配对。无需登录或输入 GitHub 令牌。'));
+}
+function syncActions(r){
+ return '<small data-journal-id="'+r.id+'">'+(device.seen.has(r.id)?'已同步':localStorage.getItem(queuePrefix+r.id)?'待同步':'本机')+'</small>';
+}
+function mobileStatus(s,refresh=false){
+ device.status=s;
+ const node=$('#mobileStatus');if(node)node.textContent=s;
+ const homeStatus=$('#mobileHome');if(homeStatus)homeStatus.textContent=s;
+ if(refresh&&view==='history'&&!modal.open&&document.activeElement?.id!=='archiveSearch')refreshHistory();
+}
+async function syncDevice(initial){
+ if(!device.key)return;
+ if(device.busy){device.again=true;return}
+ device.busy=true;
+ try{
+   if(!navigator.onLine)throw Error('离线 · 联网后在打开页面时补传');
+   mobileStatus('正在核对私有记录…');
+   let remote=initial||await mobileRequest();
+   const local=new Map(portableRecords().map(r=>[r.id,r]));
+   const pending=[...local.values()].filter(r=>localStorage.getItem(queuePrefix+r.id)).sort((a,b)=>a.type.localeCompare(b.type));
+   for(let i=0;i<pending.length;i+=2){
+     const batch=pending.slice(i,i+2).filter(r=>!remote.index[r.id]);
+     if(batch.length)remote=await mobileRequest([],batch);
+   }
+   const missing=Object.keys(remote.index).filter(id=>!local.has(id));
+   for(let i=0;i<missing.length;i+=6){
+     const want=missing.slice(i,i+6);
+     const {rows}=await mobileRequest(want);
+     for(const row of rows){
+       if(!validRecord(row)||row.draft.sample||!want.includes(row.id)||await recordHash(row)!==remote.index[row.id])throw Error('快照校验失败');
+       addRecords([row]);local.set(row.id,row);
+     }
+   }
+   const confirmed=new Set();
+   for(const [id,digest] of Object.entries(remote.index)){
+     const row=local.get(id);
+     if(!row||await recordHash(row)!==digest)throw Error('同编号记录不一致，已保留本地原件');
+     confirmed.add(id);
+     localStorage.removeItem(queuePrefix+id);
+   }
+   device.seen=confirmed;device.last=Date.now();
+   const other=local.size-confirmed.size;
+   mobileStatus('已同步 '+confirmed.size+' 条 · '+new Date().toLocaleTimeString()+(other?' · 仅本机 '+other+' 条':''),true);
+ }catch(e){
+   const msg=e.name==='QuotaExceededError'?'本机空间不足，请备份':e.name==='Error'?e.message:'网络中断，请稍后重试';
+   mobileStatus(msg+' · 本机记录保留',true);
+ }finally{
+   device.busy=false;
+   if(device.again){device.again=false;setTimeout(()=>syncDevice(),500)}
+ }
+}
+function onRecordSaved(row){
+ if(!device.key)return;
+ try{markPending(row);syncDevice()}catch{notify('已保存本机，请在 History 补传')}
+}
+document.addEventListener('click',async e=>{
+ const op=e.target.closest('[data-action]')?.dataset.action;
+ if(op==='mobile-pair'){
+   showModal('Pair Device',hint('输入个人配对码。此设备将下载私有历史，并自动上传以后保存的正式记录。旧记录需手动补传。')+
+    '<label class="field"><span>设备配对码</span><input id="pairCode" type="password" autocomplete="off" autocapitalize="none" spellcheck="false"></label>'+
+    '<p class="hint" role="status" id="pairInfo"></p><div class="buttons">'+btn('mobile-confirm','验证并配对','primary')+btn('dismiss','取消')+'</div>');
+   $('#pairCode').focus();
+ }else if(op==='mobile-confirm'){
+   const input=$('#pairCode'),info=$('#pairInfo'),code=input.value.trim().toLowerCase().replace(/[\s-]+/g,'');
+   if(!/^[0-9a-f]{32}$/.test(code)){info.textContent='请填写 32 位个人配对码';return}
+   const button=e.target.closest('button');button.disabled=true;input.value='';info.textContent='验证中…';
+   try{
+     const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(code),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+     const first=await mobileRequest([],[],key);
+     if(!modal.open||!input.isConnected)return;
+     await keyStore(key);device.key=key;modal.close();refreshHistory();await syncDevice(first);
+   }catch(err){info.textContent=err.name==='Error'?err.message:'无法配对，请检查网络和浏览器存储';button.disabled=false}
+ }else if(op==='mobile-now'){syncDevice()}
+ else if(op==='mobile-all'&&device.key){
+   if(confirm('将本机所有已保存的正式决策与结果补传到私有库？包括账户参数与备注。')){
+    try{portableRecords().filter(r=>!device.seen.has(r.id)).forEach(markPending);syncDevice()}catch{notify('无法加入队列，请检查存储空间')}
+   }
+ }else if(op==='mobile-off'&&device.key){
+   if(device.busy){notify('同步完成后再解除配对');return}
+   if(!confirm('停止本机自动同步？此浏览器已有的记录会保留。'))return;
+   await keyStore(null);device.key=null;device.seen.clear();
+   for(const r of portableRecords())localStorage.removeItem(queuePrefix+r.id);
+   mobileStatus('已解除配对 · 本机记录已保留',true);
+ }
+});
+function mobileWake(){
+ if(!document.hidden&&device.key&&!device.busy&&Date.now()-device.last>30000)syncDevice();
+}
+window.addEventListener('online',()=>syncDevice());
+document.addEventListener('visibilitychange',mobileWake);
+setInterval(mobileWake,120000);
+keyStore().then(k=>{if(k){device.key=k;refreshHistory();syncDevice()}}).catch(()=>mobileStatus('设备授权存储不可用，请使用普通浏览模式'));
+if('serviceWorker' in navigator&&(location.protocol==='https:'||location.hostname==='127.0.0.1'))navigator.serviceWorker.register('./sw.js').catch(()=>{});
+
 function showModal(title,content){
  modal.innerHTML=`<div class="modalhead"><h2 id="dialogTitle">${title}</h2>${iid('x','关闭','dismiss')}</div>${content}`;
  if(!modal.open)modal.showModal();
