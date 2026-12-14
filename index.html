@@ -3,7 +3,7 @@
 <head>
 <meta name="referrer" content="no-referrer">
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-fSt9fMwElwBr6D40MDQfd7eJ9axbJpEKCXn0e9sG+ZI=' 'sha256-eKVKX75VNoKZTpv8FDmhUoVMRYre+8mdAc85akIKk0M=' 'sha256-0hoiD34OH0bQa1cpygZ37I6aU22ir3DkNnehX5SzBO4='; img-src data:; font-src data:; style-src 'unsafe-inline'; connect-src https://tw-journal.workbench-4035291d41.workers.dev; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-fSt9fMwElwBr6D40MDQfd7eJ9axbJpEKCXn0e9sG+ZI=' 'sha256-eKVKX75VNoKZTpv8FDmhUoVMRYre+8mdAc85akIKk0M=' 'sha256-igHIESdvm3ITjri/PGxE/3b3+lZ6z0NVAZVPrZ0usD8='; img-src data:; font-src data:; style-src 'unsafe-inline'; connect-src https://tw-journal.workbench-4035291d41.workers.dev; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>Trading Workbench</title>
@@ -477,9 +477,11 @@ let chosenDraft=null, settingsDraft=null;
 const darkPref=matchMedia('(prefers-color-scheme: dark)');
 const isDark=()=>document.documentElement.dataset.theme?document.documentElement.dataset.theme==='dark':darkPref.matches;
 function notify(text){const t=$('#toast'); t.textContent=text;t.classList.add('show');clearTimeout(messageTimer);messageTimer=setTimeout(()=>t.classList.remove('show'),2700)}
-function persist(){
-  try{localStorage.setItem(key,JSON.stringify({settings,drafts}));saved=true}
+let draftMeta={versions:{},removed:{},conflicts:{}};
+function persist(push=true){
+  try{localStorage.setItem(key,JSON.stringify({settings,drafts,draftMeta}));saved=true}
   catch{saved=false}
+  if(push&&saved)scheduleDrafts();
   const node=$('#status');
   if(node)node.textContent=saved?'草稿已保存':'保存失败，请导出';
 }
@@ -498,8 +500,8 @@ function baseDraft(kind='open'){
 function samples(){return [baseDraft(),baseDraft('manage')]}
 try{
   const data=JSON.parse(localStorage.getItem(key));
-  if(Array.isArray(data?.drafts)){settings={...defaults,...data.settings};drafts=data.drafts}
-  else{drafts=[];persist()}
+  if(Array.isArray(data?.drafts)){settings={...defaults,...data.settings};drafts=data.drafts;if(data.draftMeta)draftMeta=data.draftMeta}
+  else{drafts=[];persist(false)}
 }catch{saved=false;drafts=[]}
 function header(){
   const tools=view==='tools'||tool>=0;
@@ -530,8 +532,8 @@ function home(){
        <span class="art"></span><span class="headline">${title}<small>${subtitle}</small></span><span class="go">${icon('up',20)}</span>
      </button>`).join('')}</section>
    <div class="lower">
-    <section><div class="sectTitle"><h2>Recent Drafts</h2>${list.length>3?btn('drafts','View all '+icon('right',15),'link'):''}</div>
-      <div class="drafts panel">${list.slice(0,3).map(draftRow).join('')||'<div class="empty">选择上方任一流程，开始第一份草稿。</div>'}</div>
+    <section><div class="sectTitle"><h2>Recent Drafts</h2>${device.key?btn("draft-now","同步","link"):""}${list.length>3?btn('drafts','View all '+icon('right',15),'link'):''}</div>
+      <div class="hint" data-draft-status>${esc(draftJob.message)}</div><div class="drafts panel">${list.slice(0,3).map(draftRow).join('')||'<div class="empty">选择上方任一流程，开始第一份草稿。</div>'}</div>
     </section>
     <section><div class="sectTitle"><h2>Quick Tools</h2></div>${quickCards()}</section>
    </div>
@@ -540,7 +542,7 @@ function home(){
 function draftRow(d){
   return `<div class="draftRow">
     <button class="resume" data-action="resume:${d.id}">${stockMark(d)}
-    <span class="entity"><b>${esc(d.ticker||'Untitled')}</b>${d.sample?'<small class="tag">示例</small>':''}<small>${flows[d.kind][0]}</small></span>
+    <span class="entity"><b>${esc(d.ticker||'Untitled')}</b>${d.sample?'<small class="tag">示例</small>':''}<small>${flows[d.kind][0]}${draftMeta.conflicts[d.id]?" · 冲突副本":""}</small></span>
     <span class="stage"><span>${steps[d.step]}</span><span class="segments">${steps.map((_,i)=>`<i class="${i<=d.step?'on':''}"></i>`).join('')}</span></span>
     ${icon('chev',16)}</button>${iid('dots','草稿选项','more:'+d.id)}</div>`
 }
@@ -1237,7 +1239,129 @@ document.addEventListener('change',async e=>{
  }catch{notify('文件无效、记录冲突或超过 16 MB，未导入')}
 });
 
-// Mobile pairing authorizes only journal snapshots. The GitHub token stays on the Worker.
+// Paired web clients keep editable work separate from immutable journal snapshots.
+const draftJob={busy:false,again:false,timer:null,message:''};
+const draftBytes=new TextEncoder();
+function usableDraft(d){
+ if(!d||!uuidV4(d.id)||d.sample!==false||typeof d.decision!=='string')return false;
+ const decision=d.decision||(d.kind==='manage'?'Hold':'Wait');
+ return validRecord({schema:1,id:d.id,savedAt:'2000-01-01T00:00:00.000Z',type:'decision',
+  parentId:null,draft:{...d,decision},markdown:'# draft'});
+}
+const draftMac=(key,text)=>crypto.subtle.sign('HMAC',key,draftBytes.encode(text));
+async function sealDraft(key,id,version,text){
+ const iv=crypto.getRandomValues(new Uint8Array(12));
+ const data=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:draftBytes.encode(id+version)},key,draftBytes.encode(text));
+ const bytes=new Uint8Array(12+data.byteLength);bytes.set(iv);bytes.set(new Uint8Array(data),12);
+ let raw='';for(let i=0;i<bytes.length;i+=8192)raw+=String.fromCharCode(...bytes.subarray(i,i+8192));
+ return btoa(raw);
+}
+async function openDraft(key,auth,{id,version,payload}){
+ if(!uuidV4(id))throw Error('草稿编号无效');
+ if(version==='deleted'&&payload===null)return null;
+ const bytes=Uint8Array.from(atob(payload),x=>x.charCodeAt(0));
+ const data=await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes.subarray(0,12),additionalData:draftBytes.encode(id+version)},key,bytes.subarray(12));
+ const text=new TextDecoder().decode(data),d=JSON.parse(text);
+ if(!usableDraft(d)||d.id!==id||toHex(await draftMac(auth,'draft-v1:'+text))!==version)throw Error('草稿校验失败');
+ return d;
+}
+function draftMessage(msg){
+ draftJob.message=msg;
+ for(const node of document.querySelectorAll('[data-draft-status]'))node.textContent=msg;
+ const el=$('#status');
+ if(el&&active&&!active.sample)el.textContent=!saved?'本机空间不足，请导出':msg||'草稿已保存';
+}
+function scheduleDrafts(ms=1500){
+ if(!device.key)return;
+ clearTimeout(draftJob.timer);
+ draftMessage(navigator.onLine?'草稿已存本机 · 待同步':'离线 · 草稿已存本机');
+ draftJob.timer=setTimeout(()=>syncDrafts(),ms);
+}
+async function syncDrafts(){
+ const auth=device.key;
+ if(!auth)return;
+ if(draftJob.busy){draftJob.again=true;return}
+ clearTimeout(draftJob.timer);
+ if(!navigator.onLine){draftMessage('离线 · 草稿已存本机');return}
+ draftJob.busy=true;
+ try{
+   const key=await crypto.subtle.importKey('raw',await draftMac(auth,'workbench/draft-encryption/v1'),'AES-GCM',false,['encrypt','decrypt']);
+   const known={...draftMeta.versions},changes=[],snapshot=new Map(),localHashes=new Map();
+   let size=0,overflow=false,invalid=0;
+   for(const id of Object.keys(draftMeta.removed)){
+     if(changes.length>=20){overflow=true;break}
+     changes.push({id,version:'deleted',payload:null});
+   }
+   for(const d of drafts.filter(d=>!d.sample)){
+     if(!usableDraft(d)){invalid++;continue}
+     const text=JSON.stringify(d),version=toHex(await draftMac(auth,'draft-v1:'+text));
+     snapshot.set(d.id,text);localHashes.set(d.id,version);
+     if(known[d.id]===version)continue;
+     const payload=await sealDraft(key,d.id,version,text);
+     if(size+payload.length>690000||changes.length>=20){overflow=true;continue}
+     changes.push({id:d.id,version,payload});size+=payload.length;
+   }
+   const response=await mobileRequest([],[],auth,{known,changes});
+   const decoded=await Promise.all(response.rows.map(row=>openDraft(key,auth,row)));
+   if(device.key!==auth)return;
+   let changed=false,repaint=false,conflict=false;
+   for(const c of changes){
+     if(!response.accepted.includes(c.id))continue;
+     draftMeta.versions[c.id]=c.version;
+     if(c.version==='deleted')delete draftMeta.removed[c.id];
+     changed=true;
+   }
+   for(const [i,row] of response.rows.entries()){
+     const {id:rid,version}=row,remote=decoded[i];
+     const here=drafts.find(d=>d.id===rid);
+     const editing=here&&here===active;
+     if(here&&JSON.stringify(here)!==JSON.stringify(remote)&&
+        (localHashes.get(rid)!==known[rid]||JSON.stringify(here)!==snapshot.get(rid))){
+       // A concurrent edit gets its own ID and remains open on the editing device.
+       here.id=id();here.updated=Date.now();draftMeta.conflicts[here.id]=true;
+       conflict=true;draftJob.again=true;
+     }else if(here){
+       if(remote){
+         drafts[drafts.indexOf(here)]=remote;
+         if(editing){active=remote;repaint=true}
+       }else{
+         drafts=drafts.filter(d=>d!==here);
+         if(editing){active=null;view='home';tool=-1;repaint=true}
+       }
+     }
+     if(remote&&!drafts.some(d=>d.id===rid))drafts.push(remote);
+     if(draftMeta.removed[rid]&&remote)notify('另一台设备已更新，保留了新版草稿');
+     delete draftMeta.removed[rid];
+     draftMeta.versions[rid]=version;changed=true;
+   }
+   if(changed){
+     persist(false);
+     if(view==='home'||repaint)render(false,true);
+     if(view==='history'&&!modal.open&&document.activeElement?.id!=='archiveSearch')refreshHistory();
+     if(conflict)notify('两端同时编辑，已将本机修改保留为冲突副本');
+   }
+   if(response.more||overflow)draftJob.again=true;
+   const count=drafts.filter(d=>!d.sample).length;
+   const dirty=drafts.some(d=>!d.sample&&snapshot.has(d.id)&&snapshot.get(d.id)!==JSON.stringify(d)&&!response.rows.some(r=>r.id===d.id));
+   if(dirty||Object.keys(draftMeta.removed).length)draftJob.again=true;
+   draftMessage(!saved?'本机空间不足，请导出':invalid?invalid+' 份草稿格式或大小异常，保留在本机':draftJob.again?'草稿待同步':'草稿已同步 · '+count+' 份');
+ }catch(e){
+   draftMessage(e.name==='OperationError'?'草稿无法解密，请检查配对码':'草稿同步失败 · 已保留本机，稍后重试');
+ }finally{
+   draftJob.busy=false;
+   if(draftJob.again){draftJob.again=false;scheduleDrafts(650)}
+ }
+}
+window.addEventListener('focus',()=>{if(!document.hidden)syncDrafts()});
+document.addEventListener('visibilitychange',()=>syncDrafts());
+window.addEventListener('online',()=>syncDrafts());
+setInterval(()=>{if(!document.hidden&&!draftJob.busy)syncDrafts()},30000);
+document.addEventListener('click',e=>{
+ const op=e.target.closest('[data-action]')?.dataset.action;
+ if(op==='home'||op==='draft-now')syncDrafts();
+});
+
+// Pairing covers editable drafts and journal snapshots. The GitHub token stays on the Worker.
 const journalHost='https://tw-journal.workbench-4035291d41.workers.dev';
 const device={key:null,busy:false,again:false,status:'未配对 · 正式记录仅在此浏览器保存',seen:new Set(),last:0};
 const queuePrefix='tw-web:pending:';
@@ -1255,15 +1379,16 @@ function keyStore(value){
    };
  });
 }
-async function mobileRequest(want=[],send=[],key=device.key){
- const body=JSON.stringify({at:Date.now(),want,send});
+async function mobileRequest(want=[],send=[],key=device.key,drafts=null){
+ const body=JSON.stringify({at:Date.now(),want,send,...(drafts?{drafts}:{})});
  const sig=toHex(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(body)));
  const ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),40000);
  try{
    const r=await fetch(journalHost+'/v1/sync',{method:'POST',credentials:'omit',redirect:'error',cache:'no-store',
-    headers:{'Content-Type':'application/json','X-Workbench-Signature':sig},body,signal:ctrl.signal});
+    headers:{'Content-Type':'application/json','X-Workbench-Signature':sig},body,keepalive:!!drafts&&body.length<58000&&document.hidden,signal:ctrl.signal});
    if(!r.ok)throw Error(({401:'配对码无效或设备时间不准确',409:'记录有冲突，请刷新后重试',412:'私有库信息变化，已暂停',422:'记录未通过校验',424:'请检查私有库授权是否到期',503:'服务等待私有库授权'})[r.status]||'同步服务暂不可用');
    const data=await r.json();
+   if(drafts){if(!Array.isArray(data.accepted)||!Array.isArray(data.rows))throw Error('草稿服务未就绪');return data}
    if(!data.index||Array.isArray(data.index)||!Array.isArray(data.rows)||data.rows.length!==want.length||
     !Object.entries(data.index).every(([id,h])=>uuidV4(id)&&/^[0-9a-f]{40}$/.test(h)))throw Error('无法验证云端目录');
    return data;
@@ -1281,7 +1406,7 @@ function markPending(r){
 function syncPanel(){
  return panel('Private Sync','<p id="mobileStatus" role="status" class="hint">'+esc(device.status)+'</p>'+
  '<div class="buttons">'+(device.key?btn('mobile-now','立即同步','primary')+btn('mobile-all','补传已有记录')+btn('mobile-off','解除配对','link'):btn('mobile-pair','Pair Device · 配对设备','primary'))+'</div>'+
- hint(device.key?'配对后自动同步新决策和结果。未同步的旧记录可手动补传。':'仅在个人设备上配对。无需登录或输入 GitHub 令牌。'));
+ '<p class="hint" data-draft-status>'+esc(draftJob.message)+'</p>'+hint(device.key?'草稿在已配对设备间自动同步。仅正式决策和结果进入 GitHub 和周报。':'仅在个人设备上配对。无需登录或输入 GitHub 令牌。'));
 }
 function syncActions(r){
  return '<small data-journal-id="'+r.id+'">'+(device.seen.has(r.id)?'已同步':localStorage.getItem(queuePrefix+r.id)?'待同步':'本机')+'</small>';
@@ -1340,7 +1465,7 @@ function onRecordSaved(row){
 document.addEventListener('click',async e=>{
  const op=e.target.closest('[data-action]')?.dataset.action;
  if(op==='mobile-pair'){
-   showModal('Pair Device',hint('输入个人配对码。此设备将下载私有历史，并自动上传以后保存的正式记录。旧记录需手动补传。')+
+   showModal('Pair Device',hint('输入个人配对码。配对将同步本机已有和新建的草稿、下载私有历史，并上传新保存的正式记录。')+
     '<label class="field"><span>设备配对码</span><input id="pairCode" type="password" autocomplete="off" autocapitalize="none" spellcheck="false"></label>'+
     '<p class="hint" role="status" id="pairInfo"></p><div class="buttons">'+btn('mobile-confirm','验证并配对','primary')+btn('dismiss','取消')+'</div>');
    $('#pairCode').focus();
@@ -1352,17 +1477,17 @@ document.addEventListener('click',async e=>{
      const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(code),{name:'HMAC',hash:'SHA-256'},false,['sign']);
      const first=await mobileRequest([],[],key);
      if(!modal.open||!input.isConnected)return;
-     await keyStore(key);device.key=key;modal.close();refreshHistory();await syncDevice(first);
+     await keyStore(key);device.key=key;modal.close();refreshHistory();await Promise.all([syncDevice(first),syncDrafts()]);
    }catch(err){info.textContent=err.name==='Error'?err.message:'无法配对，请检查网络和浏览器存储';button.disabled=false}
- }else if(op==='mobile-now'){syncDevice()}
+ }else if(op==='mobile-now'){syncDevice();syncDrafts()}
  else if(op==='mobile-all'&&device.key){
    if(confirm('将本机所有已保存的正式决策与结果补传到私有库？包括账户参数与备注。')){
     try{portableRecords().filter(r=>!device.seen.has(r.id)).forEach(markPending);syncDevice()}catch{notify('无法加入队列，请检查存储空间')}
    }
  }else if(op==='mobile-off'&&device.key){
-   if(device.busy){notify('同步完成后再解除配对');return}
+   if(device.busy||draftJob.busy){notify('同步完成后再解除配对');return}
    if(!confirm('停止本机自动同步？此浏览器已有的记录会保留。'))return;
-   await keyStore(null);device.key=null;device.seen.clear();
+   await keyStore(null);device.key=null;device.seen.clear();draftMessage('');
    for(const r of portableRecords())localStorage.removeItem(queuePrefix+r.id);
    mobileStatus('已解除配对 · 本机记录已保留',true);
  }
@@ -1373,7 +1498,7 @@ function mobileWake(){
 window.addEventListener('online',()=>syncDevice());
 document.addEventListener('visibilitychange',mobileWake);
 setInterval(mobileWake,120000);
-keyStore().then(k=>{if(k){device.key=k;refreshHistory();syncDevice()}}).catch(()=>mobileStatus('设备授权存储不可用，请使用普通浏览模式'));
+keyStore().then(k=>{if(k){device.key=k;if(view==='home')render(false,true);else refreshHistory();syncDevice();syncDrafts()}}).catch(()=>mobileStatus('设备授权存储不可用，请使用普通浏览模式'));
 if('serviceWorker' in navigator&&(location.protocol==='https:'||location.hostname==='127.0.0.1'))navigator.serviceWorker.register('./sw.js').catch(()=>{});
 
 function showModal(title,content){
@@ -1417,7 +1542,7 @@ function openSettings(){
  const item=(k,label)=>field(k,label,{data:settingsDraft});
  showModal('Settings',row(item('account','账户净值 · USD'),item('risk','单笔风险 · %'),item('limit','仓位上限 · %'))+
  row(item('rate','年化利率 · %'),item('dividend','年化股息率 · %'))+
- hint('默认值只用于新建分析。设置和草稿保存在浏览器中。正式决策会包含当时的账户与风险参数。清除网站数据前，请导出记录。')+
+ hint('默认值只用于新建分析。设置保存在当前浏览器，配对后草稿跨设备同步。正式决策会包含当时的账户与风险参数。清除网站数据前，请导出记录。')+
  '<div id="settingError"></div><div class="buttons">'+btn('save-settings','Save settings','primary')+btn('dismiss','Cancel')+'</div>');
 }
 function saveSettings(){
@@ -1504,9 +1629,9 @@ document.addEventListener('click',async e=>{
    const clone={...copy(chosenDraft),id:id(),created:Date.now(),updated:Date.now(),sample:false};
    drafts.unshift(clone);persist();go('work',clone);notify('已复制到新草稿');break
   }
-  case 'remove':showModal('Delete draft?',hint('删除 '+esc(chosenDraft.ticker||'Untitled')+' 的这份草稿？此操作不可撤销。')+
+  case 'remove':showModal('Delete draft?',hint('删除 '+esc(chosenDraft.ticker||'Untitled')+' 的这份草稿？配对后会同步删除其他设备上的副本。正式决策不受影响。')+
     '<div class="buttons">'+btn('dismiss','Cancel')+btn('confirm-remove','删除草稿','danger')+'</div>');break;
-  case 'confirm-remove':drafts=drafts.filter(x=>x.id!==chosenDraft.id);persist();go('home');break;
+  case 'confirm-remove':if(!chosenDraft.sample)draftMeta.removed[chosenDraft.id]=true;drafts=drafts.filter(x=>x.id!==chosenDraft.id);persist();go('home');break;
   case 'step':{
    if(d.step===3&&Number(arg)>3){
     try{if(keepAssumption(d,d.revision||''))d.revision=''}
