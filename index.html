@@ -3,7 +3,7 @@
 <head>
 <meta name="referrer" content="no-referrer">
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-fSt9fMwElwBr6D40MDQfd7eJ9axbJpEKCXn0e9sG+ZI=' 'sha256-eKVKX75VNoKZTpv8FDmhUoVMRYre+8mdAc85akIKk0M=' 'sha256-igHIESdvm3ITjri/PGxE/3b3+lZ6z0NVAZVPrZ0usD8='; img-src data:; font-src data:; style-src 'unsafe-inline'; connect-src https://tw-journal.workbench-4035291d41.workers.dev; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-fSt9fMwElwBr6D40MDQfd7eJ9axbJpEKCXn0e9sG+ZI=' 'sha256-wWO93WLrm+4kg4bdDt1wKqJd4Nwt5QbKXu7chOc0f8A=' 'sha256-YJ6YKB54fVeSQErtoYybpvs8MnQYNb/1Sj3dwdjYBwk='; img-src data:; font-src data:; style-src 'unsafe-inline'; connect-src https://tw-journal.workbench-4035291d41.workers.dev; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>Trading Workbench</title>
@@ -304,6 +304,25 @@ dialog a.btn{text-decoration:none}
  .actions{padding-left:1px}
  .actions .iconBtn{width:30px}
 }
+.snapshotNav{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-top:16px;color:var(--secondary);font:13px var(--ui)}
+.snapshotNav .buttons{margin:0}
+.snapshotNav~.workspace :disabled{opacity:1}
+.snapshotNav~.workspace textarea{field-sizing:content;max-height:48vh}
+.dCard{font:14px/1.5 var(--ui);font-variant-numeric:tabular-nums}
+.dTag{color:var(--secondary);overflow-wrap:anywhere}
+.dKpi{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));text-align:center;margin:16px 0 18px;color:var(--secondary);font-size:13px}
+.dKpi strong{display:block;color:var(--fg);font:500 clamp(20px,3vw,30px)/1.18 var(--serif);margin-top:7px;overflow-wrap:anywhere}
+.dKpi div+div{border-left:1px solid var(--line)}
+.dRail{position:relative;padding-top:26px;margin:4px 0 14px;font-size:13px}
+.dRail b{position:absolute;top:0;left:clamp(60px,var(--risk),100% - 60px);transform:translateX(-50%);white-space:nowrap;font-weight:500}
+.dRail i{display:block;height:6px;background:linear-gradient(to right,var(--down) var(--risk),var(--up) var(--risk));position:relative}
+.dRail i:after{content:"";position:absolute;top:-5px;left:var(--risk);height:16px;width:2px;background:var(--fg)}
+.dRail div,.dLine{display:flex;justify-content:space-between;align-items:center;gap:6px}
+.dRail div{padding-top:7px}
+.dLine{border-top:1px solid var(--line);padding:7px 0;color:var(--secondary)}
+.dLine strong{font-weight:500;font-size:16px;color:var(--fg);text-align:right;overflow-wrap:anywhere}
+.dLine small{font-size:12px;margin-left:6px}
+@media(max-width:520px){.dCard,.dRail{font-size:12px}.dLine strong{font-size:14px}.dKpi{font-size:12px}.dLine small{margin-left:2px}.dLine>span{flex-shrink:0}}
 
 </style>
 </head>
@@ -423,7 +442,12 @@ dialog a.btn{text-decoration:none}
     return result;
   }
 
-  globalThis.TWMath = {plan, price, size};
+  // Bound terminal quotes only. Five terminal prices cannot identify first passage.
+  function bounded(a, probs, stop, target) {
+    check(nonnegative(stop)&&stop<a.base&&target>a.base&&positive(target),'请在 Risk Exposure 核对止损和目标价。');
+    return stats(a.values.map(x=>Math.max(stop,Math.min(target,x))),a.base,probs);
+  }
+  globalThis.TWMath = {plan, price, size, bounded};
 })();
 
 </script>
@@ -554,6 +578,7 @@ function render(focus=false,refresh=false){
   main.classList.toggle('refresh',refresh);
   bindings=[];header();
   main.innerHTML=view==='home'?home():view==='tools'?library():view==='history'?historyPage():workspace();
+  if(view==='snapshot')lockSnapshot();
   if(focus){
     const title=main.querySelector('h1');
     if(title){title.tabIndex=-1;title.focus({preventScroll:true})}
@@ -756,7 +781,7 @@ function exposure(d){
    (weight>d.limit?caution('计划仓位超过 '+percent(d.limit)+' 的上限，请核对集中度。'):'')+
    (loss>s.budget+1e-9?caution('按止损价成交的亏损已超过风险预算。'):'')+
    (!q?caution('当前计划数量为 0。请检查预算与单笔风险。'):'')+
-   metrics([['目标盈利',tone(win,true)],['计划止损',tone(-loss,true)],['盈亏比','1 ∶ '+number(s.rr)],['保本胜率',percent(s.breakeven)]])+
+   metrics([['目标盈利',tone(win,true)],['计划止损',tone(-loss,true)],['盈亏比',number(s.rr)+' : 1'],['保本胜率',percent(s.breakeven)]])+
    table(['压力情景','仓位盈亏','账户影响'],[...((k?[.25,.5,.75]:[.1,.2,.3]).map(x=>[(k?'期权':'正股')+'下跌 '+x*100+'%',tone(-val*x,true),tone(-weight*x)])),['价格归零',tone(-val,true),tone(-weight)]])+
    hint('预算内数量按现金与计划止损的较小限制向下取整。仓位上限用于提示。实际成交可能跳过止损价。');
 }
@@ -770,9 +795,24 @@ function risk(d){
 function rewardTool(d){
  return panel('Risk / Reward',row(field('stops.0','止损价 · $'),field('targets.0','目标价 · $'))+live(()=>safely(()=>{
  const s=sized({...d,account:100000,risk:100,instrument:'Stock'});
- return metrics([['每股风险',usd(d.spot-d.stops[0])],['每股回报',usd(d.targets[0]-d.spot)],['盈亏比','1 ∶ '+number(s.rr)],['保本胜率',percent(s.breakeven)]])+
+ return metrics([['每股风险',usd(d.spot-d.stops[0])],['每股回报',usd(d.targets[0]-d.spot)],['盈亏比',number(s.rr)+' : 1'],['保本胜率',percent(s.breakeven)]])+
  hint('按正股现价入场，假设仅有目标价与止损价两种成交结果，未计税费和滑点。');
  })));
+}
+let snapshotRecord=null;
+function lockSnapshot(){
+ const r=snapshotRecord;
+ main.querySelectorAll('input,select,textarea').forEach(el=>{
+   if(el.matches('select,[type=radio],[type=checkbox]'))el.disabled=true;
+   else el.readOnly=true;
+ });
+ main.querySelectorAll('button[data-action]').forEach(el=>{
+   if(!el.dataset.action.startsWith('step:')||el.closest('.flowHead'))el.remove();
+ });
+ main.querySelectorAll('.asideLabel,#status,.stepFoot,.context .end').forEach(el=>el.remove());
+ main.querySelector('.workspace').insertAdjacentHTML('beforebegin',
+   '<div class="wrap snapshotNav"><span>只读 · '+esc(recordTime(r))+' · 按保存参数重算</span><div class="buttons">'+
+   btn('history','History')+btn('read-record:'+r.id,'原始快照')+btn('restore-record:'+r.id,'复制为草稿','primary')+'</div></div>');
 }
 function summary(d){
  let s,r,a,errors=[];
@@ -786,15 +826,38 @@ function summary(d){
  const action=q===0?'Close':q===d.held?'Hold':q<d.held?'Reduce':'Add';
  if(d.decision&&d.decision!==action)errors.push('计划数量与决定不一致，请核对仓位。');
  }
- return metrics([['交易工具',assetName(d)],['期望收益率',tone(a?.ev)],['盈利概率',percent(a?.pop)],['最差情景',tone(a?.worst)]])+
- metrics([['计划数量',isQty(q)?q+' '+unitName(d):'—'],['计划仓位',usd(v)],['占账户',v!==null&&d.account>0?percent(v/d.account*100):'—'],['风险预算',usd(s?.budget)]])+
- `<div class="recap">${[['观察',d.observation],['看涨依据',d.bull],['看跌依据',d.bear],['未知因素',d.unknown],['预期分歧',d.edge]].filter(x=>x[1]).map(([k,v])=>`<p><b>${k}</b>${esc(v)}</p>`).join('')}</div>`+
- (errors.length?caution(errors.join(' ')):'')+hint('以上为模型估算。选择决定会更新草稿，点击 Save Decision 才会生成独立记录。不会执行交易。');
+ const i=indexOfAsset(d),base=entry(d),stop=d.stops[i],target=d.targets[i];
+ const ready=Number.isFinite(stop)&&stop>=0&&stop<base&&base>0&&target>base;
+ const bounded=ready&&a?TWMath.bounded(a,r.probs,stop,target):null;
+ const pricePct=x=>(x-base)/base*100;
+ const moneyPct=p=>tone(v===null||!Number.isFinite(p)?null:v*p/100,true)+' <small>'+tone(p)+'</small>';
+ const line=(title,val)=>'<div class="dLine"><span>'+title+'</span><strong>'+val+'</strong></div>';
+ const held=d.kind==='manage'&&isQty(d.held);
+ const weight=val=>val!==null&&d.account>0?percent(val/d.account*100):'—';
+ const exposure=(held&&base>0?weight(d.held*unit(d)*base)+' → ':'')+weight(v);
+ const proportion=ready?100*(base-stop)/(target-stop):0;
+ const flat=q===0;
+ const raw=a?'五档原始期望 '+percent(a.ev,true)+(v!==null?'（'+usd(v*a.ev/100)+'）':'')+'。':'';
+ const chart=ready?`<div class="dRail" style="--risk:${proportion}%"><b>${d.kind==='manage'?'现价':'入场'} ${usd(base)}</b><i></i><div><span class="loss">止损 ${usd(stop)}</span><span class="gain">目标 ${usd(target)}</span></div></div>`:'';
+ return '<div class="dCard"><div class="dTag">'+esc(d.ticker||'—')+' · '+esc(assetName(d))+' · '+(d.days??'—')+' 天'+(d.decision?' · '+esc(d.decision):'')+'</div>'+
+ '<div class="dKpi"><div>盈亏比<strong>'+(ready?number((target-base)/(base-stop))+' : 1':'—')+'</strong></div>'+
+ '<div>期望收益率<strong>'+tone(flat?null:bounded?.ev)+'</strong></div><div>盈利概率<strong>'+(flat?'—':percent(bounded?.pop))+'</strong></div></div>'+
+ chart+
+ line('目标盈利',ready&&!flat?moneyPct(pricePct(target)):'—')+
+ line('计划止损',ready&&!flat?moneyPct(pricePct(stop)):'—')+
+ line('期望盈亏',flat?usd(0):bounded&&v!==null?tone(v*bounded.ev/100,true):'—')+
+ line('计划仓位',(held?d.held+' → ':'')+(isQty(q)?q:'—')+' '+unitName(d)+' · '+usd(v))+
+ line('账户占比',exposure)+'</div>'+
+ (s&&v!==null&&v*(base-stop)/base>s.budget+1e-8?caution('计划止损超过预算 '+usd(s.budget)+'，预算内最多 '+s.qty+' '+unitName(d)+'。'):'')+
+ (errors.length?caution(errors.join(' ')):'')+
+ hint(flat?'计划持仓为零，后续仓位盈亏按零计算。':bounded?raw+'上方按 Risk Exposure 限定期末价格，未模拟途中触发或跳空。':raw+'请核对情景和 Risk Exposure 参数。')+
+ '<details class="note"><summary>分析依据</summary><div class="recap">'+
+ [['观察',d.observation],['看涨依据',d.bull],['看跌依据',d.bear],['未知因素',d.unknown],['预期分歧',d.edge]].filter(x=>x[1]).map(([k,v])=>`<p><b>${k}</b>${esc(v)}</p>`).join('')+'</div></details>';
 }
 function decision(d){
  const list=d.kind==='manage'?['Hold','Add','Reduce','Close']:['Open','Wait','Reject'];
  return panel('Decision Summary',live(()=>summary(d)))+
- panel('Exit Plan',row(area('invalid','观点失效条件','什么事实会改变你的判断？'),area('exit','退出计划','何时止盈、止损或重新评估？'))+
+ panel('Exit Plan',hint('止盈和止损统一取自第六步 Risk Exposure。下方文字仅作备注，不参与计算。')+row(area('invalid','观点失效条件','什么事实会改变你的判断？'),area('exit','退出备注','提前退出或重新评估的条件'))+
  area('uncertain','剩余不确定性','还有哪些问题没有答案？',2))+
  panel('My Decision',radio('decision','当前决定',list)+area('rationale','决定的理由','也可以暂时保留判断。',2)+
  row(...(d.decision==='Wait'?[field('waitFor','等待条件',{type:'text'})]:[]),field('reviewDate','复查日期',{type:'date'}))+
@@ -899,6 +962,13 @@ function markdown(d, record = null) {
       const loss = q*mult*(base-d.stops[idx]);
       line('按止损价成交损失 '+usd(loss),'目标盈利 '+usd(q*mult*(d.targets[idx]-base)),
         '盈亏比 '+number(sizing.rr),'保本胜率 '+pct(sizing.breakeven));
+      if (plan && q>0) {
+        try {
+          const bounded=TWMath.bounded(asset(d,plan),plan.probs,d.stops[idx],d.targets[idx]);
+          line('按止盈止损限定期末价格','期望收益率 '+pct(bounded.ev),'期望盈亏 '+usd(value*bounded.ev/100),'盈利概率 '+pct(bounded.pop));
+          out.push('仅按期末五档计算，未模拟途中触发、跳空和滑点。');
+        } catch { /* Preserve partial analyses when the chosen contract is incomplete. */ }
+      }
       if (loss>sizing.budget+1e-9) warnings.add('计划止损金额超过风险预算。');
       if (value>d.account+1e-9) warnings.add('仓位市值超过账户金额。');
     }
@@ -1130,7 +1200,7 @@ function readRecord(r){
  const links=linked.map(x=>btn('read-record:'+x.id,(review?'原决策 ':x.outcome?'结果 ':'复盘 ')+recordTime(x),'link')).join('');
  showModal(esc(d.ticker||'Untitled')+' · '+(review?(r.outcome?'Outcome':'Review'):esc(d.decision)),
    '<textarea class="preview" id="recordText" aria-label="Markdown 快照" readonly></textarea>'+
-   '<div class="buttons">'+(review?(r.outcome&&!d.sample?weeklyLink(r.outcome.date):''):btn('review-record:'+r.id,'Record Outcome','primary'))+
+   '<div class="buttons">'+btn('view-steps:'+r.id,'查看七步')+(review?(r.outcome&&!d.sample?weeklyLink(r.outcome.date):''):btn('review-record:'+r.id,'Record Outcome','primary'))+
    btn('restore-record:'+r.id,icon('copy',15)+' 复制为草稿')+
    '</div>'+
    hint(d.sample?'示例只保存在本地。':'同步状态请在 History 中查看。')+
@@ -1143,7 +1213,7 @@ function compareRecords(){
  const rows=[
    ['保存时间',r=>recordTime(r)],['决定',r=>esc(r.draft.decision)],['工具',r=>esc(assetName(r.draft))],
    ['股价',r=>usd(r.draft.spot)],['持有天数',r=>r.draft.days??'—'],['当前 IV',r=>percent(r.draft.iv)],
-   ['最大波动',r=>percent(r.metrics?.maxMove)],['期望收益率',r=>tone(r.metrics?.ev)],['盈利概率',r=>percent(r.metrics?.pop)],
+   ['最大波动',r=>percent(r.metrics?.maxMove)],['原始期望收益率',r=>tone(r.metrics?.ev)],['止盈止损后 · 期末估算',r=>safely(()=>{const d=r.draft,p=TWMath.plan(d),i=indexOfAsset(d);return tone(TWMath.bounded(asset(d,p),p.probs,d.stops[i],d.targets[i]).ev)})],['盈利概率',r=>percent(r.metrics?.pop)],
    ['最差情景',r=>tone(r.metrics?.worst)],['计划数量',r=>isQty(r.metrics?.qty)?r.metrics.qty+' '+unitName(r.draft):'—'],
    ['计划市值',r=>usd(r.metrics?.value)],['仓位占比',r=>percent(r.metrics?.weight)],['风险预算',r=>usd(r.metrics?.budget)],
    ['实际盈亏 · USD',r=>r.outcome?.pnl==null?'—':tone(r.outcome.pnl,true)],['实际收益率',r=>r.outcome?.returnPct==null?'—':tone(r.outcome.returnPct)],
@@ -1561,6 +1631,7 @@ function download(){
  setTimeout(()=>URL.revokeObjectURL(link.href),15000);modal.close();
 }
 function handleField(e){
+ if(view==='snapshot'&&!modal.contains(e.target))return;
  const input=e.target, path=input.dataset.field;
  if(!path)return;
  const d=modal.contains(input)?settingsDraft:current();
@@ -1584,7 +1655,7 @@ document.addEventListener('input',handleField);
 document.addEventListener('change',handleField);
 document.addEventListener('focusout',e=>{
  const f=e.target;
- if(f.dataset?.field==='ticker'&&current()){
+ if(view!=='snapshot'&&f.dataset?.field==='ticker'&&current()){
    const ticker=f.value.trim().toUpperCase();current().ticker=ticker;f.value=ticker;touch(current());updateLive()
  }
 });
@@ -1593,7 +1664,15 @@ document.addEventListener('click',async e=>{
  if(!control)return;
  const [action,arg]=control.dataset.action.split(':');
  const d=current();
+ if(view==='snapshot'&&action==='step'){
+   active.step=Number(arg);render(true);return;
+ }
  switch(action){
+  case 'view-steps':{
+   const r=allRecords().find(x=>x.id===arg);
+   if(r){snapshotRecord=r;go('snapshot',{...copy(r.draft),step:6})}
+   break;
+  }
   case 'history':go('history');break;
   case 'confirm-draft':{
    const previous=drafts.find(x=>x.id===arg);
