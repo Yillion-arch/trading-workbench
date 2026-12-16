@@ -1,5 +1,5 @@
 // Only cache this site's public app shell. Never cache sync traffic.
-const name='tw-shell-96f6f33ca53d9b5e';
+const name='tw-shell-378c0cdc90595a55';
 const root=new URL('./',self.location.href).href;
 self.addEventListener('install',event=>event.waitUntil((async()=>{
  const r=await fetch(root,{cache:'reload',credentials:'omit'});
